@@ -36,6 +36,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # This job writes the proposed lists and the status with a write token, so it builds without a cache another job may have filled.
+          cache: false
       - name: Read the sources
         run: go run ./cmd/fetch -summary "$RUNNER_TEMP/summary.md"
       - name: Write the status
