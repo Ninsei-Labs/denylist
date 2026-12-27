@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -326,6 +327,111 @@ func TestTheStatusNamesTheFilesAndWhenMainsWereLastTheSources(t *testing.T) {
 	}
 	if err := writeStatus(path, dir, "main", day(26)); err == nil || read() != "checked 2026-10-19 "+digest+"\n" {
 		t.Errorf("a main digest that is no digest: %v, the file %q", err, read())
+	}
+}
+
+// The check after a merge vouches for main's files on its own day exactly when their addresses are the sources',
+// whatever their notes say, and never rewrites a list whose notes alone differ. On Monday the UK and the EU each
+// listed one address more; the merged files hold the check's notes, notes a reviewer corrected, or other
+// addresses. The status lines are the README's form, over the SHA-256 of the files written out here. Made-up
+// sources and addresses.
+func TestTheCheckAfterAMergeVouchesForMainsAddressesWhateverTheirNotes(t *testing.T) {
+	const (
+		a = "0x1111111111111111111111111111111111111111"
+		b = "0x2222222222222222222222222222222222222222"
+		c = "0x3333333333333333333333333333333333333333"
+		d = "0x4444444444444444444444444444444444444444"
+		e = "0x5555555555555555555555555555555555555555"
+		f = "0x6666666666666666666666666666666666666666"
+		g = "0x7777777777777777777777777777777777777777"
+		h = "0x8888888888888888888888888888888888888888"
+	)
+	ukBody, euBody := "<Designations>"+strings.Join([]string{b, c, f, g}, " ")+"</Designations>", "<export>"+d+" "+e+"</export>"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sdn.zip":
+			w.Write(zipped(t, sdnDoc("1", entry("GROUP", "", [2]string{"Digital Currency Address - ETH", a}))))
+		case "/uk.xml":
+			w.Write([]byte(ukBody))
+		case "/eu.xml":
+			w.Write([]byte(euBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	list := func(name, path string, lines ...string) string {
+		return fmt.Sprintf("name: %s\nurl: %s%s\npublished: 2026-12-28\naddresses: %d\n%s\n", name, srv.URL, path, len(lines), strings.Join(lines, "\n"))
+	}
+	sha := func(files ...string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(files, "")))) }
+	const found = " # found in the source on 2026-12-28"
+	ofac := list("OFAC", "/sdn.zip", a+" # GROUP")
+	uk := func(lines ...string) string {
+		return list("UK", "/uk.xml", append([]string{b + " # X0001"}, lines...)...)
+	}
+	ukFound, euFound := uk(c+found, f+" # X0003", g+" # X0004"), list("EU", "/eu.xml", d+" # EU.1", e+found)
+	proposed, before := sha(ofac, ukFound, euFound), strings.Repeat("e", 64)
+	monday := "checked 2026-12-28 " + proposed + " main 2026-12-21 " + before + "\n"
+	const today = "2026-12-30"
+	for _, tc := range []struct {
+		name    string
+		uk, eu  string // main's files after the merge; ofac.txt is the source's in every row
+		vouched string // the day main's files then have, "" for none
+		same    bool   // the sources give main's own files, byte for byte
+	}{
+		{"merged as proposed", ukFound, euFound, today, true},
+		{"the UK's note corrected", uk(c+" # X0002 A DESIGNATION", f+" # X0003", g+" # X0004"), euFound, today, true},
+		{"both notes corrected", uk(c+" # X0002 A DESIGNATION", f+" # X0003", g+" # X0004"),
+			list("EU", "/eu.xml", d+" # EU.1", e+" # EU.2 An entry"), today, true},
+		{"an address the source does not list", uk(c+found, f+" # X0003", g+" # X0004", h+" # by hand"), euFound, "", false},
+		{"an address of the source left out", ukFound, list("EU", "/eu.xml", d+" # EU.1"), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range map[string]string{"ofac.txt": ofac, "uk.txt": tc.uk, "eu.txt": tc.eu, "checked": monday} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			main := sha(ofac, tc.uk, tc.eu)
+			now := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+			if _, err := run(context.Background(), dir, false, now, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			var after []string
+			for _, name := range denylist.Files {
+				body, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				after = append(after, string(body))
+			}
+			if same := slices.Equal(after, []string{ofac, tc.uk, tc.eu}); same != tc.same {
+				t.Fatalf("main's files kept: %v, want %v; the UK's and the EU's are\n%s\n%s", same, tc.same, after[1], after[2])
+			}
+			path := filepath.Join(dir, "checked")
+			if err := writeStatus(path, dir, main, now); err != nil {
+				t.Fatal(err)
+			}
+			line, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "checked " + today + " " + sha(after...) + "\n"; string(line) != want {
+				t.Fatalf("the status is %q, want %q", line, want)
+			}
+			status, err := denylist.ParseChecked(line)
+			if err != nil {
+				t.Fatal(err)
+			}
+			day := ""
+			if on, ok := status.Vouches(main); ok {
+				day = on.Format(time.DateOnly)
+			}
+			if day != tc.vouched {
+				t.Fatalf("main's files are vouched for on %q, want %q", day, tc.vouched)
+			}
+		})
 	}
 }
 

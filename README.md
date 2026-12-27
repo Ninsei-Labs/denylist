@@ -35,7 +35,8 @@ and their status (`ParseChecked`, `Digest`, `Status.Vouches`).
   (`Status.Vouches`).
 
 A reader should take the three files whole, refuse a file that does not read, keep the lists it had when a
-read fails, and treat lists whose last check is old as stale: the check runs every week.
+read fails, and treat lists whose last check is old as stale: the check runs every week, and after every merge
+that changes a list.
 
 ## How the lists change
 
@@ -51,6 +52,12 @@ note: the reviewer replaces it with the designation it comes from. A source that
 fifth fewer addresses than its file, fails the run before any file is written and opens an issue: such a drop
 is checked by hand. Every run that read all three sources writes the status above, so a reader sees the check
 is alive even when no list changed.
+
+A merge to main that changes a list starts the same check within minutes. It proposes nothing and writes the
+status, so files merged with a note corrected by hand have a day again as soon as the sources give the same
+addresses. Files whose addresses differ from a source get no new day. When that run fails after a merge with
+corrected notes, start the workflow by hand once the source can be read: until then no check vouches for main's
+files.
 
 To check by hand: `go run ./cmd/fetch -check` writes nothing and fails when a list differs from its source;
 `go run ./cmd/fetch` writes the files.

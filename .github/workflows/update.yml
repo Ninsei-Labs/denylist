@@ -5,6 +5,10 @@ name: update
 # than its file, fails the run and opens an issue. Every run that read all three sources writes
 # "checked <day> <digest>" to the status branch, the digest that of the files the sources give now, and while
 # main's files differ, " main <day> <digest>": the last day they were the sources' own (cmd/fetch -status).
+# A push to main that changes a list starts the same check, so files merged with a note corrected by hand have a
+# day within minutes. That run writes the status and proposes nothing: update/lists may hold the notes a reviewer
+# corrected on the open pull request, and a new difference waits for Monday. The pushes of a run go to status and
+# update/lists, never to main, so no run starts another.
 # A pull request this workflow opens starts no other workflow (GitHub's rule for its token), so the run tests
 # the lists it proposes itself (.github/test.sh, the ci workflow's checks) and records the result on the
 # proposed commit as the commit status "test"; a failure also opens the issue. Main also requires
@@ -15,6 +19,9 @@ name: update
 on:
   schedule:
     - cron: '17 6 * * 1'
+  push:
+    branches: [main]
+    paths: [ofac.txt, uk.txt, eu.txt]
   workflow_dispatch:
 permissions:
   contents: write
@@ -32,7 +39,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # zizmor: ignore[artipacked] -- v7.0.1; this trusted scheduled job pushes list and status commits; it uploads no artifacts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # zizmor: ignore[artipacked] -- v7.0.1; this trusted job runs on main alone and pushes list and status commits; it uploads no artifacts.
+        with:
+          # The status is about main as it is now, also when a run waited or an old one is started again.
+          ref: main
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -52,11 +62,15 @@ jobs:
           fi
           go run ./cmd/fetch -status "$dir/checked" -main "$main"
           git -C "$dir" add checked
-          git -C "$dir" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -q -m "chore: checked $day"
-          git -C "$dir" push origin HEAD:status
+          # A second check on one day may find what the first one wrote.
+          if ! git -C "$dir" diff --cached --quiet; then
+            git -C "$dir" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "chore: checked $day"
+            git -C "$dir" push origin HEAD:status
+          fi
           gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"
       - name: Propose the changes
+        if: github.event_name != 'push'
         run: |
           if git diff --quiet -- ofac.txt uk.txt eu.txt; then
             echo "the lists are as their sources give them"
