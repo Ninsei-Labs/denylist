@@ -27,12 +27,13 @@ and their status (`ParseChecked`, `Digest`, `Status.Vouches`).
 
 - The files: `https://raw.githubusercontent.com/Ninsei-Labs/denylist/main/ofac.txt`, `uk.txt` and `eu.txt`.
 - The status of the weekly check: `https://raw.githubusercontent.com/Ninsei-Labs/denylist/status/checked`,
-  one line, `checked YYYY-MM-DD <digest>`: the day of the last check that read all three sources, and the
-  SHA-256 of the three files as the sources gave them then (`cat ofac.txt uk.txt eu.txt | sha256sum`). When
-  it is not the digest of the files on main, the sources have changed and the change awaits review; the line
-  then goes on ` main YYYY-MM-DD <digest>`, the last day main's files were the sources' own, and their
-  digest. So the check vouches for the files on main as of that day while their update awaits review
-  (`Status.Vouches`).
+  one line, `checked YYYY-MM-DD <digest>`: the day of the three files as the last check left them, and their
+  SHA-256 (`cat ofac.txt uk.txt eu.txt | sha256sum`). When it is not the digest of the files on main, the
+  sources have changed and the change awaits review; the line then goes on ` main YYYY-MM-DD <digest>`, the
+  day of main's files, and their digest. So the check vouches for the files on main as of that day while their
+  update awaits review (`Status.Vouches`).
+- The day of a set of files is the oldest day on which each of its lists was last read at its source. It moves
+  forward only with a check that read all three: files proposed while a source fails have the day main's have.
 
 A reader should take the three files whole, refuse a file that does not read, keep the lists it had when a
 read fails, and treat lists whose last check is old as stale: the check runs every week, and after every merge
@@ -48,10 +49,14 @@ proposes (`.github/test.sh`, the checks of every pull request) and records the r
 the `test` check. Main also requires `house-rules / check`, `workflows`, `secrets` and `lint`, which start only
 on a person's event: the reviewing code owner closes and reopens the pull request, and those checks run on the
 proposed commit before it can merge. A new address from the UK or EU list comes with the day it was found as its
-note: the reviewer replaces it with the designation it comes from. A source that cannot be read, or lists a
-fifth fewer addresses than its file, fails the run before any file is written and opens an issue: such a drop
-is checked by hand. Every run that read all three sources writes the status above, so a reader sees the check
-is alive even when no list changed.
+note: the reviewer replaces it with the designation it comes from. Every run that read all three sources writes
+the status above, so a reader sees the check is alive even when no list changed.
+
+A source that cannot be read, or lists a fifth fewer addresses than its file, holds back its own list, which
+stays as main has it: such a drop is checked by hand. The run fails and an issue names the source; the changes of
+the other lists are proposed all the same. When a list pull request was open as the run began, the run leaves that
+pull request and the status as they are, since it may hold a change of the list that could not be read. A note
+corrected in a pull request made while a source fails leaves main without a day until a check has read all three.
 
 A merge to main that changes a list starts the same check within minutes. It proposes nothing and writes the
 status, so files merged with a note corrected by hand have a day again as soon as the sources give the same
