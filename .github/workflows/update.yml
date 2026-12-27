@@ -2,9 +2,11 @@ name: update
 # Every Monday the lists are read against their sources (cmd/fetch). A difference becomes one pull request,
 # opened or updated, listing every address added and removed with its source. Nothing merges by itself: main
 # takes it only with a code owner's review. A source that cannot be read, or lists a fifth fewer addresses
-# than its file, fails the run and opens an issue. Every run that read all three sources writes
-# "checked <day> <digest>" to the status branch, the digest that of the files the sources give now, and while
-# main's files differ, " main <day> <digest>": the last day they were the sources' own (cmd/fetch -status).
+# than its file, holds back its own list: the others are proposed, the run fails and an issue names the source.
+# Every run that read all three sources writes "checked <day> <digest>" to the status branch, the digest that of
+# the files the sources give now, and while main's files differ, " main <day> <digest>": the last day they were
+# the sources' own (cmd/fetch -status). After a run in which a source failed the files proposed have the day
+# main's have (-partial). When a list pull request was open as the run began, it leaves that and the status as they are.
 # A push to main that changes a list starts the same check, so files merged with a note corrected by hand have a
 # day within minutes. That run writes the status and proposes nothing: update/lists may hold the notes a reviewer
 # corrected on the open pull request, and a new difference waits for Monday. The pushes of a run go to status and
@@ -39,6 +41,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # Asked before main is checked out: a list pull request merged from here on still counts as open in this run. Asked
+      # later, a run in which a source fails would write the day of the main it has over the one of the files merged since.
+      - name: Ask whether a list pull request is open
+        id: open
+        run: |
+          lists=$(gh pr list --repo "$GITHUB_REPOSITORY" --head update/lists --state open --json number --jq length) || lists=unknown
+          echo "lists=$lists" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # zizmor: ignore[artipacked] -- v7.0.1; this trusted job runs on main alone and pushes list and status commits; it uploads no artifacts.
         with:
           # The status is about main as it is now, also when a run waited or an old one is started again.
@@ -49,20 +58,36 @@ jobs:
           # This job writes the proposed lists and the status with a write token, so it builds without a cache another job may have filled.
           cache: false
       - name: Read the sources
-        run: go run ./cmd/fetch -summary "$RUNNER_TEMP/summary.md"
+        id: sources
+        env:
+          OPEN_LISTS: ${{ steps.open.outputs.lists }}
+        run: |
+          if go run ./cmd/fetch -summary "$RUNNER_TEMP/summary.md"; then
+            echo "partial=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A summary says the check went through and only sources failed. An open list pull request may hold a change
+          # of the list this run could not read: it stays, and so does the status that vouches for it. An answer that
+          # did not come counts as open.
+          if [ -e "$RUNNER_TEMP/summary.md" ] && [ "$OPEN_LISTS" = "0" ]; then
+            echo "partial=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit 1
       - name: Write the status
+        id: status
+        if: ${{ !cancelled() && steps.sources.outputs.partial != '' }}
+        env:
+          PARTIAL: ${{ steps.sources.outputs.partial }}
         run: |
           day=$(date -u +%F)
           main=$({ git show HEAD:ofac.txt; git show HEAD:uk.txt; git show HEAD:eu.txt; } | sha256sum | cut -d' ' -f1)
           dir="$RUNNER_TEMP/status"
-          if git fetch --depth=1 origin status; then
-            git worktree add --detach "$dir" FETCH_HEAD
-          else
-            git worktree add --orphan -b status "$dir"
-          fi
-          go run ./cmd/fetch -status "$dir/checked" -main "$main"
-          git -C "$dir" add checked
-          # A second check on one day may find what the first one wrote.
+          # Without the status branch the step fails and nothing is proposed: its files would have no day.
+          git fetch --depth=1 origin status
+          git worktree add --detach "$dir" FETCH_HEAD
+          go run ./cmd/fetch -status "$dir/checked" -main "$main" -partial="$PARTIAL"
+          git -C "$dir" add -A
+          # While a source stays down the day stands still, and a second check on one day may find what the first wrote.
           if ! git -C "$dir" diff --cached --quiet; then
             git -C "$dir" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "chore: checked $day"
@@ -70,10 +95,10 @@ jobs:
           fi
           gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"
       - name: Propose the changes
-        if: github.event_name != 'push'
+        if: ${{ !cancelled() && steps.status.outcome == 'success' && github.event_name != 'push' }}
         run: |
           if git diff --quiet -- ofac.txt uk.txt eu.txt; then
-            echo "the lists are as their sources give them"
+            echo "no list read differs from its source"
             exit 0
           fi
           day=$(date -u +%F)
@@ -109,6 +134,15 @@ jobs:
         if: failure()
         run: |
           title="The weekly check of the lists failed"
-          if [ "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq length)" = "0" ]; then
-            gh issue create --title "$title" --body "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Readers keep the lists they have until the check runs again."
+          { echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Readers keep the lists of main until a change is merged."
+            if [ -e "$RUNNER_TEMP/summary.md" ]; then
+              echo
+              cat "$RUNNER_TEMP/summary.md"
+            fi; } > "$RUNNER_TEMP/failed.md"
+          # An issue still open takes this failure as a comment: it may be another source than the one before.
+          issue=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -z "$issue" ]; then
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/failed.md"
+          else
+            gh issue comment "$issue" --body-file "$RUNNER_TEMP/failed.md"
           fi

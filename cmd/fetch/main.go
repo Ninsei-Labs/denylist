@@ -6,11 +6,11 @@
 // source, the body of the pull request the weekly workflow opens. With -check it writes nothing and fails
 // when a list differs from its source. With -status it reads no source: it writes the status of today's check
 // to the file named (denylist.Next), from the files in -dir, main's digest given with -main, and the status
-// the file held.
+// the file held; with -partial too, that of a check in which a source failed (denylist.NextPartial).
 //
 // A source that cannot be read, reads in a form other than the one expected, or lists a fifth fewer
-// addresses than the file holds fails the run before any file is written: it is never taken for a list of
-// fewer or no addresses.
+// addresses than the file holds holds back its own list: the file stays as it was, never written as a list of
+// fewer or no addresses. The other lists are written, and the run fails, naming each source that did.
 package main
 
 import (
@@ -40,9 +40,10 @@ func main() {
 	summary := flag.String("summary", "", "write every change, as Markdown, to this file")
 	status := flag.String("status", "", "write the status of today's check to this file, reading no source")
 	mainDigest := flag.String("main", "", "with -status: the digest of main's list files")
+	partial := flag.Bool("partial", false, "with -status: a source failed, so the day does not move")
 	flag.Parse()
 	if *status != "" {
-		if err := writeStatus(*status, *dir, *mainDigest, time.Now().UTC()); err != nil {
+		if err := writeStatus(*status, *dir, *mainDigest, *partial, time.Now().UTC()); err != nil {
 			fmt.Fprintln(os.Stderr, "fetch: "+err.Error())
 			os.Exit(1)
 		}
@@ -50,16 +51,10 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	changes, err := run(ctx, *dir, *check, time.Now().UTC(), os.Stdout)
+	changes, err := fetch(ctx, *dir, *summary, *check, time.Now().UTC(), os.Stdout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fetch: "+err.Error())
 		os.Exit(1) //nolint:gocritic // Exiting the process releases the timeout and all requests; no persistent work is deferred.
-	}
-	if *summary != "" {
-		if err := os.WriteFile(*summary, []byte(markdown(changes)), 0o644); err != nil { //nolint:gosec // The summary contains public sanctions-list changes and is intended to be readable.
-			fmt.Fprintln(os.Stderr, "fetch: "+err.Error())
-			os.Exit(1)
-		}
 	}
 	if len(changes) > 0 && *check {
 		fmt.Println("the lists differ from their sources: run go run ./cmd/fetch and propose the change")
@@ -67,10 +62,21 @@ func main() {
 	}
 }
 
+// fetch runs one check and writes its summary to the file summary names, "" for none, also when a source failed:
+// the summary then says which list was held back and why.
+func fetch(ctx context.Context, dir, summary string, check bool, now time.Time, out io.Writer) ([]change, error) {
+	changes, err := run(ctx, dir, check, now, out)
+	if summary != "" && (err == nil || len(changes) > 0) {
+		err = errors.Join(err, os.WriteFile(summary, []byte(markdown(changes)), 0o644)) //nolint:gosec // The summary contains public sanctions-list changes and is intended to be readable.
+	}
+	return changes, err
+}
+
 // writeStatus writes the status of a check on the day of now to path: the digest of the list files in dir, as
 // the sources gave them, and while main's (mainDigest) differ, the last day those were vouched for, carried
-// from the status path held. A status that cannot be read carries nothing.
-func writeStatus(path, dir, mainDigest string, now time.Time) error {
+// from the status path held. A status that cannot be read carries nothing. After a partial check, one in which a
+// source failed, the files have the day main's had, and with no such day path stays as it was.
+func writeStatus(path, dir, mainDigest string, partial bool, now time.Time) error {
 	if len(mainDigest) != 64 || strings.Trim(mainDigest, "0123456789abcdef") != "" {
 		return fmt.Errorf("-main %q is not a digest", mainDigest)
 	}
@@ -86,29 +92,38 @@ func writeStatus(path, dir, mainDigest string, now time.Time) error {
 	if b, err := os.ReadFile(path); err == nil { //nolint:gosec // The status path is an operator-supplied output file, read to carry its prior status.
 		prev, _ = denylist.ParseChecked(b)
 	}
-	day := now.UTC().Truncate(24 * time.Hour)
-	return os.WriteFile(path, []byte(denylist.Next(prev, day, denylist.Digest(files...), mainDigest).String()+"\n"), 0o644) //nolint:gosec // The published status contains only dates and public list digests.
+	next := denylist.Next(prev, now.UTC().Truncate(24*time.Hour), denylist.Digest(files...), mainDigest)
+	if partial {
+		var ok bool
+		if next, ok = denylist.NextPartial(prev, denylist.Digest(files...), mainDigest); !ok {
+			return nil
+		}
+	}
+	return os.WriteFile(path, []byte(next.String()+"\n"), 0o644) //nolint:gosec // The published status contains only dates and public list digests.
 }
 
-// change is what a source holds now against its file: the addresses added, with their notes, and removed.
+// change is what a source holds now against its file: the addresses added, with their notes, and removed; or why
+// its list was held back.
 type change struct {
 	name           string
 	added, removed []string
 	notes          map[string]string
+	held           error
 }
 
 // minShare is the least share of a file's addresses a source may list: a sharper drop is a source that
 // changed its form, or a mistake, until a person says otherwise.
 const minShare = 0.8
 
-// run reads every source and checks it against its file before it writes any file: a source that fails leaves
-// all three as they were. Writes begin only after every source passed.
+// run reads every source and checks each against its file before it writes any file. A source that fails leaves its
+// own file as it was; the changed lists of the others are written, and the error names every source that failed.
 func run(ctx context.Context, dir string, check bool, now time.Time, out io.Writer) ([]change, error) {
 	have, err := denylist.Read(dir)
 	if err != nil {
 		return nil, err
 	}
 	var changes []change
+	var failed []error
 	type write struct {
 		path string
 		b    []byte
@@ -122,12 +137,15 @@ func run(ctx context.Context, dir string, check bool, now time.Time, out io.Writ
 		}
 		notes := notesOf(old)
 		read, published, err := readSource(ctx, s)
-		if err != nil {
-			return nil, err
+		if err == nil && float64(len(read)) < minShare*float64(len(s.Addresses)) {
+			err = fmt.Errorf("the source lists %d addresses against the file's %d: a drop this sharp is checked by hand",
+				len(read), len(s.Addresses))
 		}
-		if float64(len(read)) < minShare*float64(len(s.Addresses)) {
-			return nil, fmt.Errorf("%s: the source lists %d addresses against the file's %d: a drop this sharp is checked by hand",
-				s.Name, len(read), len(s.Addresses))
+		if err != nil {
+			failed = append(failed, fmt.Errorf("%s: %w", s.Name, err))
+			changes = append(changes, change{name: s.Name, held: err})
+			fmt.Fprintf(out, "%s: held back\n", s.Name) //nolint:errcheck // Progress output is advisory; the returned error says why the list was held back.
+			continue
 		}
 		c := change{name: s.Name, notes: map[string]string{}}
 		c.added, c.removed = diff(s.Addresses, slices.Sorted(maps(read)))
@@ -157,14 +175,14 @@ func run(ctx context.Context, dir string, check bool, now time.Time, out io.Writ
 		writes = append(writes, write{path, file(s, published, read)})
 	}
 	if check {
-		return changes, nil
+		return changes, errors.Join(failed...)
 	}
 	for _, w := range writes {
 		if err := os.WriteFile(w.path, w.b, 0o644); err != nil { //nolint:gosec // Sanctions lists are public files consumed by other readers.
 			return nil, err
 		}
 	}
-	return changes, nil
+	return changes, errors.Join(failed...)
 }
 
 // readSource reads a list's source: each address in EVM form with its note (OFAC's names the entries that list
@@ -270,16 +288,39 @@ func file(s denylist.Source, published string, read map[string]string) []byte {
 	return []byte(b.String())
 }
 
-// markdown is every change as a pull request's body says it.
+// markdown is every change, and every list held back, as a pull request's body says it.
 func markdown(changes []change) string {
-	if len(changes) == 0 {
-		return "The lists are the same as their sources.\n"
+	held := 0
+	for _, c := range changes {
+		if c.held != nil {
+			held++
+		}
 	}
 	var b strings.Builder
-	b.WriteString("The lists as their sources give them now. Review each address added (its note says where it\n")
-	b.WriteString("comes from; correct a note by hand where it should name the designation) and each removed before\n")
-	b.WriteString("merging: readers use the lists of main as they are.\n")
+	switch {
+	case len(changes) == 0:
+		return "The lists are the same as their sources.\n"
+	case held == len(changes):
+		b.WriteString("No list whose source could be read has changed.\n")
+	default:
+		b.WriteString("The lists as their sources give them now. Review each address added (its note says where it\n")
+		b.WriteString("comes from; correct a note by hand where it should name the designation) and each removed before\n")
+		b.WriteString("merging: readers use the lists of main as they are.\n")
+	}
+	if held > 0 {
+		b.WriteString("\nNot every source gave its list. A list held back is as main has it, and the day of the check does not\n")
+		b.WriteString("move until a run has read all three.\n")
+	}
+	if held > 0 && held < len(changes) {
+		b.WriteString("If you correct a note here before merging, main has no day of the check until then: start the workflow\n")
+		b.WriteString("by hand once every source can be read.\n")
+	}
 	for _, c := range changes {
+		if c.held != nil {
+			// Indented, the source's own words in the reason stay plain text.
+			fmt.Fprintf(&b, "\n## %s: held back\n\n    %s\n", c.name, strings.ReplaceAll(c.held.Error(), "\n", "\n    "))
+			continue
+		}
 		fmt.Fprintf(&b, "\n## %s\n\n", c.name)
 		for _, a := range c.added {
 			fmt.Fprintf(&b, "- added `%s`: %s\n", a, c.notes[a])
@@ -309,6 +350,10 @@ func diff(have, read []string) (added, removed []string) {
 	return added, removed
 }
 
+// sourceTimeout is the most one source may take: all three, each at its longest, fit in the run's ten minutes, so
+// sources that hang do not hold back the list of one that answers.
+const sourceTimeout = 3 * time.Minute
+
 // get reads a source whole. OFAC answers an unknown file with 200 and nothing, so an empty body is an error.
 func get(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -317,7 +362,7 @@ func get(ctx context.Context, url string) ([]byte, error) {
 	}
 	// OFAC refuses a request without one.
 	req.Header.Set("User-Agent", "Ninsei-Labs denylist fetch")
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	resp, err := (&http.Client{Timeout: sourceTimeout}).Do(req)
 	if err != nil {
 		return nil, err
 	}

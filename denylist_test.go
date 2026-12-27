@@ -197,6 +197,36 @@ func TestEachCheckVouchesForMainsFilesOnTheLastDayTheyWereTheSources(t *testing.
 	}
 }
 
+// After a check that could not read every source the files it leaves have the day main's files have, which is when
+// the list held back was last read; the check has no other day to give, and says so when main's files have none.
+// Made-up digests.
+func TestACheckThatLacksASourceGivesNoLaterDayThanMains(t *testing.T) {
+	A, B, C := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	for _, c := range []struct {
+		prev, digest, main string
+		want               string // "" when no status is written
+	}{
+		{"checked 2026-10-05 " + A, A, A, "checked 2026-10-05 " + A},
+		{"checked 2026-10-05 " + A, B, A, "checked 2026-10-05 " + B + " main 2026-10-05 " + A},
+		{"checked 2026-10-12 " + B + " main 2026-10-05 " + A, C, A, "checked 2026-10-05 " + C + " main 2026-10-05 " + A},
+		{"checked 2026-10-12 " + B + " main 2026-10-05 " + A, B, B, "checked 2026-10-12 " + B},
+		{"checked 2026-10-12 " + B + " main 2026-10-05 " + A, B, C, ""},
+		{"checked 2026-10-12 " + B + " main 2026-10-05 " + A, C, C, ""},
+	} {
+		prev, err := ParseChecked([]byte(c.prev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, ok := NextPartial(prev, c.digest, c.main)
+		if ok != (c.want != "") || ok && s.String() != c.want {
+			t.Errorf("%q, files %.1s, main %.1s: %q (%v), want %q", c.prev, c.digest, c.main, s.String(), ok, c.want)
+		}
+	}
+	if s, ok := NextPartial(Status{}, A, A); ok {
+		t.Errorf("no status before: %q", s.String())
+	}
+}
+
 // The digest of the lists is what sha256sum gives the three files one after the other (the weekly workflow
 // writes it so): worked here for two made-up files, "a" and "b", whose SHA-256 together is that of "ab".
 func TestTheDigestIsTheFilesInOrder(t *testing.T) {

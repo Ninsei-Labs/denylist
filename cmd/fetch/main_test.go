@@ -186,7 +186,7 @@ func zipped(t *testing.T, doc string) []byte {
 // A run writes each list as its source gives it now: OFAC's addresses with the entries that list them, the
 // UK's and the EU's with the notes they had and the day a new one was found; it summarises every address
 // added and removed with its source; with -check it writes nothing; and a source that lists a fifth fewer
-// addresses than its file fails the whole run, nothing written. Made-up sources and addresses.
+// addresses than its file fails the run and leaves its own file as it was. Made-up sources and addresses.
 func TestARunWritesTheListsAsTheirSourcesGiveThem(t *testing.T) {
 	const (
 		a = "0x1111111111111111111111111111111111111111"
@@ -286,7 +286,8 @@ func TestARunWritesTheListsAsTheirSourcesGiveThem(t *testing.T) {
 
 // The status a check writes names the digest of the files in the directory, and while main's differ, the last
 // day main's were vouched for, from the status the file held; a malformed status carries nothing, and a main
-// digest that is no digest writes nothing. Made-up files.
+// digest that is no digest writes nothing. After a check in which a source failed the files have the day main's
+// had, never the day of that check, and a status that has none for main's files stays byte for byte. Made-up files.
 func TestTheStatusNamesTheFilesAndWhenMainsWereLastTheSources(t *testing.T) {
 	dir := t.TempDir()
 	var files [][]byte
@@ -297,7 +298,7 @@ func TestTheStatusNamesTheFilesAndWhenMainsWereLastTheSources(t *testing.T) {
 		}
 		files = append(files, b)
 	}
-	digest, other := denylist.Digest(files...), strings.Repeat("e", 64)
+	digest, other, corrected := denylist.Digest(files...), strings.Repeat("e", 64), strings.Repeat("c", 64)
 	path := filepath.Join(dir, "checked")
 	read := func() string {
 		b, _ := os.ReadFile(path)
@@ -306,14 +307,21 @@ func TestTheStatusNamesTheFilesAndWhenMainsWereLastTheSources(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 10, d, 6, 17, 0, 0, time.UTC) }
 	for _, c := range []struct {
 		held, main string
+		partial    bool
 		on         time.Time
 		want       string
 	}{
-		{"", digest, day(5), "checked 2026-10-05 " + digest + "\n"},
-		{"checked 2026-10-05 " + other + "\n", other, day(12), "checked 2026-10-12 " + digest + " main 2026-10-05 " + other + "\n"},
-		{"checked 2026-10-12 " + digest + " main 2026-10-05 " + other + "\n", other, day(19), "checked 2026-10-19 " + digest +
+		{"", digest, false, day(5), "checked 2026-10-05 " + digest + "\n"},
+		{"checked 2026-10-05 " + other + "\n", other, false, day(12), "checked 2026-10-12 " + digest + " main 2026-10-05 " + other + "\n"},
+		{"checked 2026-10-12 " + digest + " main 2026-10-05 " + other + "\n", other, false, day(19), "checked 2026-10-19 " + digest +
 			" main 2026-10-05 " + other + "\n"},
-		{"not a status\n", other, day(19), "checked 2026-10-19 " + digest + "\n"},
+		{"checked 2026-10-05 " + other + "\n", other, true, day(12), "checked 2026-10-05 " + digest + " main 2026-10-05 " + other + "\n"},
+		{"checked 2026-10-12 " + digest + " main 2026-10-05 " + other + "\n", digest, true, day(19), "checked 2026-10-12 " + digest + "\n"},
+		{"checked 2026-10-05 " + digest + "\n", digest, true, day(12), "checked 2026-10-05 " + digest + "\n"},
+		{"checked 2026-10-05 " + other + "\n", corrected, true, day(12), "checked 2026-10-05 " + other + "\n"},
+		{"not a status\n", other, true, day(12), "not a status\n"},
+		{"", digest, true, day(12), ""},
+		{"not a status\n", other, false, day(19), "checked 2026-10-19 " + digest + "\n"},
 	} {
 		if err := os.WriteFile(path, []byte(c.held), 0o644); err != nil {
 			t.Fatal(err)
@@ -321,11 +329,11 @@ func TestTheStatusNamesTheFilesAndWhenMainsWereLastTheSources(t *testing.T) {
 		if c.held == "" {
 			os.Remove(path)
 		}
-		if err := writeStatus(path, dir, c.main, c.on); err != nil || read() != c.want {
-			t.Errorf("held %q, main %.8s: wrote %q (%v), want %q", c.held, c.main, read(), err, c.want)
+		if err := writeStatus(path, dir, c.main, c.partial, c.on); err != nil || read() != c.want {
+			t.Errorf("held %q, main %.8s, partial %v: wrote %q (%v), want %q", c.held, c.main, c.partial, read(), err, c.want)
 		}
 	}
-	if err := writeStatus(path, dir, "main", day(26)); err == nil || read() != "checked 2026-10-19 "+digest+"\n" {
+	if err := writeStatus(path, dir, "main", false, day(26)); err == nil || read() != "checked 2026-10-19 "+digest+"\n" {
 		t.Errorf("a main digest that is no digest: %v, the file %q", err, read())
 	}
 }
@@ -410,7 +418,7 @@ func TestTheCheckAfterAMergeVouchesForMainsAddressesWhateverTheirNotes(t *testin
 				t.Fatalf("main's files kept: %v, want %v; the UK's and the EU's are\n%s\n%s", same, tc.same, after[1], after[2])
 			}
 			path := filepath.Join(dir, "checked")
-			if err := writeStatus(path, dir, main, now); err != nil {
+			if err := writeStatus(path, dir, main, false, now); err != nil {
 				t.Fatal(err)
 			}
 			line, err := os.ReadFile(path)
@@ -435,15 +443,17 @@ func TestTheCheckAfterAMergeVouchesForMainsAddressesWhateverTheirNotes(t *testin
 	}
 }
 
-// A source that cannot be read, or answers with something other than its list, fails the whole run and leaves
-// every file as it was, whatever the other sources give and in whichever list it happens: an HTTP error (one
-// with the list in its body too), an empty answer, an error page answered with 200 (one that names an address
-// the file holds, so only the form refuses it), an SDN_XML.ZIP that is not one or holds a second file, and a
-// list after the first that drops to three of its five addresses. Every other source changes its list, so a
-// file written before the failure would show. Made-up sources, addresses and pages.
-func TestASourceThatIsNotItsListFailsTheRunAndWritesNothing(t *testing.T) {
+// A source that cannot be read, or answers with something other than its list, fails the run and holds back its own
+// list alone, whichever it is and however many fail: its file stays byte for byte, every other list is written, and
+// the error and the summary name each source that failed and why. The ways to fail: an HTTP error (one with the
+// list in its body too), an empty answer, an error page answered with 200 (one that names an address the file
+// holds, so only the form refuses it), an SDN_XML.ZIP that is not one or holds a second file, a list in its form
+// with no address, and one that drops to three of its five addresses; one that drops to four is written. Every
+// source that answers adds an address, so a list held back without cause would show. Made-up sources, addresses
+// and pages.
+func TestASourceThatFailsHoldsBackItsOwnListAlone(t *testing.T) {
 	addr := func(n int) string { return fmt.Sprintf("0x%040x", n) }
-	ofac, uk, eu, added := []string{addr(0x11), addr(0x12)}, []string{addr(0x31), addr(0x32), addr(0x33), addr(0x34), addr(0x35)},
+	ofac, uk, eu, added := []string{addr(0x11), addr(0x12), addr(0x13), addr(0x14), addr(0x15)}, []string{addr(0x31), addr(0x32), addr(0x33), addr(0x34), addr(0x35)},
 		[]string{addr(0x41), addr(0x42), addr(0x43), addr(0x44), addr(0x45)}, addr(0x55)
 	now := time.Date(2026, 10, 12, 6, 17, 0, 0, time.UTC)
 	type answer struct {
@@ -483,36 +493,55 @@ func TestASourceThatIsNotItsListFailsTheRunAndWritesNothing(t *testing.T) {
 		return []byte("<!DOCTYPE html><html><head><title>Service unavailable</title></head><body><p>Try again later. " +
 			"Last search: " + a + "</p></body></html>")
 	}
+	const zipPath, ukPath, euPath = "/sdn.zip", "/uk.xml", "/eu.xml"
+	ukOf := func(addrs ...string) []byte {
+		return []byte("<Designations>" + strings.Join(addrs, " ") + "</Designations>")
+	}
+	euOf := func(addrs ...string) []byte { return []byte("<export>" + strings.Join(addrs, " ") + "</export>") }
+	down := answer{http.StatusServiceUnavailable, []byte("try again later")}
+	type held map[string]string // a list held back to what the error says of it
 	for _, tc := range []struct {
-		name   string
-		path   string
-		answer answer
-		says   string
+		name    string
+		answers map[string]answer   // what a source gives in place of its good answer
+		held    held                // the lists held back
+		wrote   map[string][]string // the lists written with other addresses than their good answer's
 	}{
-		{"OFAC answers 404", "/sdn.zip", answer{http.StatusNotFound, []byte("404 page not found\n")}, "/sdn.zip: 404 Not Found"},
-		{"OFAC answers 500 with its list", "/sdn.zip", answer{http.StatusInternalServerError, good["/sdn.zip"].body},
-			"/sdn.zip: 500 Internal Server Error"},
-		{"the UK answers 500 with its list", "/uk.xml", answer{http.StatusInternalServerError, good["/uk.xml"].body},
-			"/uk.xml: 500 Internal Server Error"},
-		{"the EU answers 503 with its list", "/eu.xml", answer{http.StatusServiceUnavailable, good["/eu.xml"].body},
-			"/eu.xml: 503 Service Unavailable"},
-		{"OFAC answers nothing", "/sdn.zip", ok(nil), "/sdn.zip: an empty answer"},
-		{"the UK answers nothing", "/uk.xml", ok(nil), "/uk.xml: an empty answer"},
-		{"the EU answers nothing", "/eu.xml", ok(nil), "/eu.xml: an empty answer"},
-		{"OFAC answers an error page", "/sdn.zip", ok(page(ofac[0])), "SDN_XML.ZIP: zip: not a valid zip file"},
-		{"the UK answers an error page", "/uk.xml", ok(page(uk[0])), "no <Designations near the start"},
-		{"the EU answers an error page", "/eu.xml", ok(page(eu[0])), "no <export near the start"},
-		{"OFAC's zip holds a second file", "/sdn.zip", ok(twoFiles()), "SDN_XML.ZIP holds 2 files, not SDN.XML alone"},
-		{"the UK's list drops after OFAC's changed", "/uk.xml", ok([]byte("<Designations>" + strings.Join(uk[:3], " ") + "</Designations>")),
-			"UK: the source lists 3 addresses against the file's 5"},
-		{"the EU's list drops after the others changed", "/eu.xml", ok([]byte("<export>" + strings.Join(eu[:3], " ") + "</export>")),
-			"EU: the source lists 3 addresses against the file's 5"},
+		{"every source answers its list", nil, nil, nil},
+		{"OFAC answers 404", map[string]answer{zipPath: {http.StatusNotFound, []byte("404 page not found\n")}},
+			held{"OFAC": "/sdn.zip: 404 Not Found"}, nil},
+		{"OFAC answers 500 with its list", map[string]answer{zipPath: {http.StatusInternalServerError, good[zipPath].body}},
+			held{"OFAC": "/sdn.zip: 500 Internal Server Error"}, nil},
+		{"the UK answers 500 with its list", map[string]answer{ukPath: {http.StatusInternalServerError, good[ukPath].body}},
+			held{"UK": "/uk.xml: 500 Internal Server Error"}, nil},
+		{"the EU answers 503 with its list", map[string]answer{euPath: {http.StatusServiceUnavailable, good[euPath].body}},
+			held{"EU": "/eu.xml: 503 Service Unavailable"}, nil},
+		{"OFAC answers nothing", map[string]answer{zipPath: ok(nil)}, held{"OFAC": "/sdn.zip: an empty answer"}, nil},
+		{"the UK answers nothing", map[string]answer{ukPath: ok(nil)}, held{"UK": "/uk.xml: an empty answer"}, nil},
+		{"the EU answers nothing", map[string]answer{euPath: ok(nil)}, held{"EU": "/eu.xml: an empty answer"}, nil},
+		{"OFAC answers an error page", map[string]answer{zipPath: ok(page(ofac[0]))}, held{"OFAC": "SDN_XML.ZIP: zip: not a valid zip file"}, nil},
+		{"the UK answers an error page", map[string]answer{ukPath: ok(page(uk[0]))}, held{"UK": "no <Designations near the start"}, nil},
+		{"the EU answers an error page", map[string]answer{euPath: ok(page(eu[0]))}, held{"EU": "no <export near the start"}, nil},
+		{"OFAC's zip holds a second file", map[string]answer{zipPath: ok(twoFiles())},
+			held{"OFAC": "SDN_XML.ZIP holds 2 files, not SDN.XML alone"}, nil},
+		{"the EU's list holds no address", map[string]answer{euPath: ok(euOf())}, held{"EU": "/eu.xml: no address in EVM form at all"}, nil},
+		{"OFAC's list drops to three of five", map[string]answer{zipPath: ok(zipped(t, sdn(ofac[:3]...)))},
+			held{"OFAC": "the source lists 3 addresses against the file's 5"}, nil},
+		{"the UK's list drops to three of five", map[string]answer{ukPath: ok(ukOf(uk[:3]...))},
+			held{"UK": "the source lists 3 addresses against the file's 5"}, nil},
+		{"the EU's list drops to three of five", map[string]answer{euPath: ok(euOf(eu[:3]...))},
+			held{"EU": "the source lists 3 addresses against the file's 5"}, nil},
+		{"the EU's list drops to four of five", map[string]answer{euPath: ok(euOf(eu[:4]...))}, nil, map[string][]string{"EU": eu[:4]}},
+		{"OFAC and the UK are down", map[string]answer{zipPath: down, ukPath: down}, held{"OFAC": "/sdn.zip: 503", "UK": "/uk.xml: 503"}, nil},
+		{"OFAC and the EU are down", map[string]answer{zipPath: down, euPath: down}, held{"OFAC": "/sdn.zip: 503", "EU": "/eu.xml: 503"}, nil},
+		{"the UK and the EU are down", map[string]answer{ukPath: down, euPath: down}, held{"UK": "/uk.xml: 503", "EU": "/eu.xml: 503"}, nil},
+		{"every source is down", map[string]answer{zipPath: down, ukPath: down, euPath: down},
+			held{"OFAC": "/sdn.zip: 503", "UK": "/uk.xml: 503", "EU": "/eu.xml: 503"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				ans, found := good[r.URL.Path]
-				if r.URL.Path == tc.path {
-					ans, found = tc.answer, true
+				ans, found := tc.answers[r.URL.Path]
+				if !found {
+					ans, found = good[r.URL.Path]
 				}
 				if !found {
 					http.NotFound(w, r)
@@ -523,58 +552,232 @@ func TestASourceThatIsNotItsListFailsTheRunAndWritesNothing(t *testing.T) {
 			}))
 			defer srv.Close()
 			dir := t.TempDir()
-			list := func(name, path string, addrs []string) []byte {
-				return []byte("name: " + name + "\nurl: " + srv.URL + path + "\npublished: 2026-10-08\naddresses: " + fmt.Sprint(len(addrs)) + "\n" +
-					strings.Join(addrs, " # an entry\n") + " # an entry\n")
-			}
-			before := map[string][]byte{"ofac.txt": list("OFAC", "/sdn.zip", ofac), "uk.txt": list("UK", "/uk.xml", uk),
-				"eu.txt": list("EU", "/eu.xml", eu)}
-			for name, body := range before {
-				if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
+			lists := []struct {
+				name, file, path string
+				addrs            []string
+			}{{"OFAC", "ofac.txt", zipPath, ofac}, {"UK", "uk.txt", ukPath, uk}, {"EU", "eu.txt", euPath, eu}}
+			before := map[string][]byte{}
+			for _, l := range lists {
+				before[l.name] = []byte("name: " + l.name + "\nurl: " + srv.URL + l.path + "\npublished: 2026-10-08\naddresses: 5\n" +
+					strings.Join(l.addrs, " # an entry\n") + " # an entry\n")
+				if err := os.WriteFile(filepath.Join(dir, l.file), before[l.name], 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
-			changes, err := run(context.Background(), dir, false, now, io.Discard)
-			if err == nil || !strings.Contains(err.Error(), tc.says) {
-				t.Fatalf("%v, %d lists changed; want a failure saying %q", err, len(changes), tc.says)
+			summary := filepath.Join(t.TempDir(), "summary.md")
+			_, err := fetch(context.Background(), dir, summary, false, now, io.Discard)
+			if (err != nil) != (len(tc.held) > 0) {
+				t.Fatalf("the run ended with %v; %d lists are to be held back", err, len(tc.held))
 			}
-			for name, body := range before {
-				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || !bytes.Equal(got, body) {
-					t.Errorf("%s was written:\n%s", name, got)
+			md, readErr := os.ReadFile(summary)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			for _, l := range lists {
+				got, readErr := os.ReadFile(filepath.Join(dir, l.file))
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				heading := "## " + l.name + "\n"
+				if why, back := tc.held[l.name]; back {
+					if !bytes.Equal(got, before[l.name]) {
+						t.Errorf("%s was written:\n%s", l.file, got)
+					}
+					if !strings.Contains(err.Error(), l.name+": ") || !strings.Contains(err.Error(), why) {
+						t.Errorf("the error says %q; want %s and %q", err, l.name, why)
+					}
+					if !strings.Contains(string(md), "## "+l.name+": held back\n") || !strings.Contains(string(md), why) ||
+						strings.Contains(string(md), heading) {
+						t.Errorf("the summary does not say %s was held back for %q:\n%s", l.name, why, md)
+					}
+					continue
+				}
+				want, change := append(slices.Clone(l.addrs), added), "- added `"+added+"`"
+				if other, ok := tc.wrote[l.name]; ok {
+					want, change = other, "- removed `"+l.addrs[4]+"`"
+				}
+				s, parseErr := denylist.Parse(got)
+				if parseErr != nil || !slices.Equal(s.Addresses, want) {
+					t.Errorf("%s holds %v (%v), want %v", l.file, s.Addresses, parseErr, want)
+				}
+				if !strings.Contains(string(md), heading) || !strings.Contains(string(md), change) {
+					t.Errorf("the summary lacks %s's %s:\n%s", l.name, change, md)
 				}
 			}
 		})
 	}
-	// With every source answering its list, the same run writes all three: the failures above are the answers'.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if ans, found := good[r.URL.Path]; found {
-			w.Write(ans.body)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-	dir := t.TempDir()
-	for name, l := range map[string]struct {
-		name, path string
-		addrs      []string
-	}{"ofac.txt": {"OFAC", "/sdn.zip", ofac}, "uk.txt": {"UK", "/uk.xml", uk}, "eu.txt": {"EU", "/eu.xml", eu}} {
-		body := "name: " + l.name + "\nurl: " + srv.URL + l.path + "\npublished: 2026-10-08\naddresses: " + fmt.Sprint(len(l.addrs)) + "\n" +
-			strings.Join(l.addrs, "\n") + "\n"
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+}
+
+// A run that cannot read its own list files is no check: it leaves no summary, by which the workflow knows a run
+// that only lacked a source.
+func TestARunWithoutItsListFilesLeavesNoSummary(t *testing.T) {
+	summary := filepath.Join(t.TempDir(), "summary.md")
+	if _, err := fetch(context.Background(), t.TempDir(), summary, false, time.Date(2026, 10, 12, 6, 17, 0, 0, time.UTC), io.Discard); err == nil {
+		t.Error("a run without its list files succeeded")
 	}
-	if changes, err := run(context.Background(), dir, false, now, io.Discard); err != nil || len(changes) != 3 {
-		t.Fatalf("every source answering its list: %d lists changed, %v; want 3", len(changes), err)
+	if _, err := os.Stat(summary); !os.IsNotExist(err) {
+		t.Errorf("the summary is there: %v", err)
 	}
-	ss, err := denylist.Read(dir)
-	if err != nil {
-		t.Fatal(err)
+}
+
+// No set of files ever has a day later than the last run that read each list it holds. Six weeks of checks: the
+// EU's source is down for three while OFAC's list changes twice, main takes the first change in between, and the EU's
+// source comes back with an address more. The same weeks run again with a note corrected in that merge: main then
+// has no day until a check read all three. The lines are the README's rule, worked out by hand; the property is
+// checked on every line against what the test saw each source give. Made-up sources and addresses.
+func TestNoFilesHaveADayLaterThanTheLastReadOfEachListTheyHold(t *testing.T) {
+	addr := func(n int) string { return fmt.Sprintf("0x%040x", n) }
+	date := func(d int) time.Time { return time.Date(2026, 11, d, 6, 17, 0, 0, time.UTC) } // November's 30 days run on into December
+	type week struct {
+		day   int
+		ofac  int  // how many addresses OFAC's source lists
+		eu    int  // how many the EU's lists, 0 while it is down
+		merge bool // main takes the files proposed, before the check
+		line  string
 	}
-	for i, want := range [][]string{ofac, uk, eu} {
-		if want = append(slices.Clone(want), added); !slices.Equal(ss[i].Addresses, want) {
-			t.Errorf("%s holds %v, want %v", ss[i].Name, ss[i].Addresses, want)
-		}
+	for _, tc := range []struct {
+		name    string
+		correct bool // the reviewer corrects a note in the first merge
+		weeks   []week
+	}{
+		// P1 and P2 are OFAC's first and second change; P3 has the EU's as well.
+		{"merged as proposed", false, []week{
+			{2, 5, 5, false, "checked 2026-11-02 A"},
+			{9, 6, 0, false, "checked 2026-11-02 P1 main 2026-11-02 A"},
+			{11, 6, 0, true, "checked 2026-11-02 P1"},
+			{16, 7, 0, false, "checked 2026-11-02 P2 main 2026-11-02 P1"},
+			{23, 7, 0, false, "checked 2026-11-02 P2 main 2026-11-02 P1"},
+			{30, 7, 6, false, "checked 2026-11-30 P3 main 2026-11-02 P1"},
+			{32, 7, 6, true, "checked 2026-12-02 P3"},
+		}},
+		{"merged with a note corrected", true, []week{
+			{2, 5, 5, false, "checked 2026-11-02 A"},
+			{9, 6, 0, false, "checked 2026-11-02 P1 main 2026-11-02 A"},
+			{11, 6, 0, true, "checked 2026-11-02 P1 main 2026-11-02 A"}, // the line is about other files: main has no day
+			{16, 7, 0, false, "checked 2026-11-02 P1 main 2026-11-02 A"},
+			{23, 7, 0, false, "checked 2026-11-02 P1 main 2026-11-02 A"},
+			{30, 7, 6, false, "checked 2026-11-30 P3"},
+			{32, 7, 6, true, "checked 2026-12-02 P3"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var now week
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var addrs []string
+				switch r.URL.Path {
+				case "/sdn.zip":
+					var entries []string
+					for i := range now.ofac {
+						entries = append(entries, entry(fmt.Sprintf("GROUP %d", i), "", [2]string{"Digital Currency Address - ETH", addr(0x100 + i)}))
+					}
+					w.Write(zipped(t, sdnDoc(fmt.Sprint(len(entries)), entries...)))
+					return
+				case "/uk.xml":
+					w.Write([]byte("<Designations>" + addr(0x200) + "</Designations>"))
+					return
+				}
+				if now.eu == 0 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				for i := range now.eu {
+					addrs = append(addrs, addr(0x300+i))
+				}
+				w.Write([]byte("<export>" + strings.Join(addrs, " ") + "</export>"))
+			}))
+			defer srv.Close()
+			main, status := map[string]string{}, filepath.Join(t.TempDir(), "checked")
+			list := func(name, path string, from, n int, note string) string {
+				b := fmt.Sprintf("name: %s\nurl: %s%s\npublished: 2026-10-30\naddresses: %d\n", name, srv.URL, path, n)
+				for i := range n {
+					b += addr(from+i) + strings.ReplaceAll(note, "%d", fmt.Sprint(i)) + "\n"
+				}
+				return b
+			}
+			main["ofac.txt"], main["uk.txt"], main["eu.txt"] = list("OFAC", "/sdn.zip", 0x100, 5, " # GROUP %d"),
+				list("UK", "/uk.xml", 0x200, 1, " # X"), list("EU", "/eu.xml", 0x300, 5, " # EU")
+			sum := func(files map[string]string) string {
+				return fmt.Sprintf("%x", sha256.Sum256([]byte(files["ofac.txt"]+files["uk.txt"]+files["eu.txt"])))
+			}
+			type held struct{ file, body string }
+			lastRead := map[held]time.Time{}                                       // the last run whose source gave this list
+			filesOf, nameOf := map[string]map[string]string{}, map[string]string{} // by digest: the files, and their name above
+			proposed, named := main, 0
+			for _, now = range tc.weeks {
+				if now.merge {
+					main = map[string]string{"ofac.txt": proposed["ofac.txt"], "uk.txt": proposed["uk.txt"], "eu.txt": proposed["eu.txt"]}
+					if tc.correct && now.eu == 0 {
+						main["ofac.txt"] = strings.Replace(main["ofac.txt"], "GROUP 5", "GROUP 5, corrected", 1)
+						if main["ofac.txt"] == proposed["ofac.txt"] {
+							t.Fatal("no note was corrected")
+						}
+					}
+				}
+				dir, today := t.TempDir(), date(now.day)
+				for name, body := range main {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_, err := run(context.Background(), dir, false, today, io.Discard)
+				if (err != nil) != (now.eu == 0) {
+					t.Fatalf("%s: the run ended with %v", today.Format(time.DateOnly), err)
+				}
+				proposed = map[string]string{}
+				for _, name := range denylist.Files {
+					body, err := os.ReadFile(filepath.Join(dir, name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					proposed[name] = string(body)
+					if name != "eu.txt" || now.eu > 0 {
+						lastRead[held{name, string(body)}] = today
+					}
+				}
+				filesOf[sum(main)], filesOf[sum(proposed)] = main, proposed
+				if err := writeStatus(status, dir, sum(main), now.eu == 0, today); err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(status)
+				if err != nil {
+					t.Fatal(err)
+				}
+				line := strings.TrimSuffix(string(b), "\n")
+				st, err := denylist.ParseChecked(b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, seen := nameOf[st.Digest]; !seen {
+					nameOf[st.Digest] = []string{"A", "P1", "P2", "P3"}[min(named, 3)]
+					if tc.correct && named == 2 {
+						nameOf[st.Digest] = "P3" // P2 is never on a line: main has no day to give it
+					}
+					named++
+				}
+				for d, name := range nameOf {
+					line = strings.ReplaceAll(line, d, name)
+				}
+				if line != now.line {
+					t.Errorf("%s: the status is %q, want %q", today.Format(time.DateOnly), line, now.line)
+				}
+				days := 0
+				for d, files := range filesOf {
+					day, vouched := st.Vouches(d)
+					if !vouched {
+						continue
+					}
+					days++
+					for name, body := range files {
+						if last, read := lastRead[held{name, body}]; !read || day.After(last) {
+							t.Errorf("%s: files have the day %s, and their %s was last read on %s (%v)", today.Format(time.DateOnly),
+								day.Format(time.DateOnly), name, last.Format(time.DateOnly), read)
+						}
+					}
+				}
+				if days == 0 {
+					t.Errorf("%s: no files have a day", today.Format(time.DateOnly))
+				}
+			}
+		})
 	}
 }

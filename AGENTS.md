@@ -24,11 +24,15 @@ is kept by whoever writes and reviews a change.
 - The lists change only by a reviewed pull request, the weekly workflow's or one by hand that says which
   source and designation each address comes from. Never shorten a list to make a check pass.
 - A list must fail closed: a source that cannot be read, or reads in another form or much shorter, fails the
-  run; it is never written as a list of fewer or no addresses.
+  run and holds back its own list; it is never written as a list of fewer or no addresses. The lists of the
+  other sources are written.
+- The day of a set of files is the oldest day on which each of its lists was last read at its source. It moves
+  forward only with a check that read all three sources (`denylist.Next`, `denylist.NextPartial`).
 - The format is the contract with every reader. A change to it is a change to `denylist.go`, the README and
   every reader, together.
 - Each way a source can fail (an HTTP error, an empty answer, an answer in another form, a sharp drop in any
-  list) is a row of the failure table in `cmd/fetch/main_test.go`, which checks that the run fails and writes no file.
+  list) is a row of the failure table in `cmd/fetch/main_test.go`, which checks that the run fails, leaves that
+  list's file as it was and writes the others.
 - Before committing: `bash .github/test.sh` passes (gofmt, `go vet` and `go test -race`, as CI runs them).
 
 Tests follow docs/TESTING.md, the organisation's test standard, kept in sync from Ninsei-Labs/.github. Read

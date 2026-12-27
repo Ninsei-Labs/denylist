@@ -31,9 +31,9 @@ var Files = []string{"ofac.txt", "uk.txt", "eu.txt"}
 const (
 	// Raw is where a reader fetches a list: Raw + one of Files.
 	Raw = "https://raw.githubusercontent.com/Ninsei-Labs/denylist/main/"
-	// Checked is the file the weekly check writes on the status branch after every run that read all three
-	// sources: "checked YYYY-MM-DD <digest>", the digest of the files it read. It shows the check is alive
-	// even when no list changed.
+	// Checked is the file the weekly check writes on the status branch: "checked YYYY-MM-DD <digest>", the day
+	// and the digest of the files it read. The day moves forward only with a run that read all three sources, so
+	// it shows the check is alive even when no list changed.
 	Checked = "https://raw.githubusercontent.com/Ninsei-Labs/denylist/status/checked"
 )
 
@@ -141,6 +141,8 @@ func Digest(files ...[]byte) string {
 
 // Status is what the status branch's checked file says of the last check against the sources:
 // "checked YYYY-MM-DD <digest>", the day of the check and the digest of the files the sources gave that day.
+// The day of a set of files is the oldest day on which each of its lists was last read at its source: after a
+// check that could not read every source it is an earlier one than the check's own (NextPartial).
 // While main's files are not those (the check's pull request is open), the line goes on
 // " main YYYY-MM-DD <digest>": the last day main's files were the check's own, and their digest.
 type Status struct {
@@ -216,4 +218,16 @@ func Next(prev Status, day time.Time, digest, mainDigest string) Status { //noli
 		}
 	}
 	return s
+}
+
+// NextPartial is the status after a check that could not read every source and left the lists of the others as
+// main has them, its files of digest and main holding files of mainDigest. A list left alone was last read at its
+// source when main's files were last vouched for, and the others now, so the files have main's day. While main's
+// files have none, no check ever read all the lists they hold: ok is false and the status stays as it was.
+func NextPartial(prev Status, digest, mainDigest string) (s Status, ok bool) { //nolint:gocritic // The previous status is an immutable input snapshot, not shared mutable state.
+	day, ok := prev.Vouches(mainDigest)
+	if !ok {
+		return prev, false
+	}
+	return Next(prev, day, digest, mainDigest), true
 }
