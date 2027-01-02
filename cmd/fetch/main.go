@@ -8,8 +8,8 @@
 // to the file named (denylist.Next), from the files in -dir, main's digest given with -main, and the status
 // the file held; with -partial too, that of a check in which a source failed (denylist.NextPartial).
 //
-// A source that cannot be read, reads in a form other than the one expected, or lists a fifth fewer
-// addresses than the file holds holds back its own list: the file stays as it was, never written as a list of
+// A source that cannot be read, reads in a form other than the one expected, or lists fewer than 80% of the
+// addresses in its file holds back its own list: the file stays as it was, never written as a list of
 // fewer or no addresses. The other lists are written, and the run fails, naming each source that did.
 package main
 

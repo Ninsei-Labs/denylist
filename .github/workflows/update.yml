@@ -1,8 +1,8 @@
 name: update
 # Every Monday the lists are read against their sources (cmd/fetch). A difference becomes one pull request,
 # opened or updated, listing every address added and removed with its source. Nothing merges by itself: main
-# takes it only with a code owner's review. A source that cannot be read, or lists a fifth fewer addresses
-# than its file, holds back its own list: the others are proposed, the run fails and an issue names the source.
+# takes it only with a code owner's review. A source that cannot be read, or lists fewer than 80% of the addresses
+# in its file, holds back its own list: the others are proposed, the run fails and an issue names the source.
 # Every run that read all three sources writes "checked <day> <digest>" to the status branch, the digest that of
 # the files the sources give now, and while main's files differ, " main <day> <digest>": the last day they were
 # the sources' own (cmd/fetch -status). After a run in which a source failed the files proposed have the day

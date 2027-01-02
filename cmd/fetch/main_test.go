@@ -185,8 +185,8 @@ func zipped(t *testing.T, doc string) []byte {
 
 // A run writes each list as its source gives it now: OFAC's addresses with the entries that list them, the
 // UK's and the EU's with the notes they had and the day a new one was found; it summarises every address
-// added and removed with its source; with -check it writes nothing; and a source that lists a fifth fewer
-// addresses than its file fails the run and leaves its own file as it was. Made-up sources and addresses.
+// added and removed with its source; with -check it writes nothing; and a source that lists fewer than 80% of
+// the addresses in its file fails the run and leaves its own file as it was. Made-up sources and addresses.
 func TestARunWritesTheListsAsTheirSourcesGiveThem(t *testing.T) {
 	const (
 		a = "0x1111111111111111111111111111111111111111"
@@ -623,8 +623,8 @@ func TestARunWithoutItsListFilesLeavesNoSummary(t *testing.T) {
 // No set of files ever has a day later than the last run that read each list it holds. Six weeks of checks: the
 // EU's source is down for three while OFAC's list changes twice, main takes the first change in between, and the EU's
 // source comes back with an address more. The same weeks run again with a note corrected in that merge: main then
-// has no day until a check read all three. The lines are the README's rule, worked out by hand; the property is
-// checked on every line against what the test saw each source give. Made-up sources and addresses.
+// has no day until a check read all three. The lines follow the rule in docs/maintenance.md. Each is worked out
+// by hand and checked against what the test saw each source give. Made-up sources and addresses.
 func TestNoFilesHaveADayLaterThanTheLastReadOfEachListTheyHold(t *testing.T) {
 	addr := func(n int) string { return fmt.Sprintf("0x%040x", n) }
 	date := func(d int) time.Time { return time.Date(2026, 11, d, 6, 17, 0, 0, time.UTC) } // November's 30 days run on into December
